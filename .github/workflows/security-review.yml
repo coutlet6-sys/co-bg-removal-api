@@ -1,0 +1,106 @@
+name: Security review
+
+on:
+  pull_request:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Code, dependencies and secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Review source with Semgrep Community Edition
+        env:
+          IMAGE: semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 # 1.190.0
+        run: |
+          docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+            --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src --entrypoint semgrep \
+            "$IMAGE" scan --config p/default --metrics=off --disable-version-check \
+            --exclude=vendor --exclude=node_modules --json --quiet . > "$RUNNER_TEMP/code.json"
+
+      - name: Check dependencies and secrets with Trivy
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 -o trivy.tgz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum --check
+          tar -xzf trivy.tgz trivy
+          ./trivy fs --scanners vuln,secret --disable-telemetry --skip-version-check \
+            --no-progress --timeout 10m --format json --output packages.json "$GITHUB_WORKSPACE"
+
+      - name: Report locations without printing code or secret values
+        if: ${{ !cancelled() }}
+        shell: python
+        working-directory: ${{ runner.temp }}
+        run: |
+          import json, os, pathlib, re
+          findings = []
+          failed = False
+
+          def add(level, check, path, line=1):
+              global failed
+              failed |= level == "error"
+              path = str(path).removeprefix(os.environ["GITHUB_WORKSPACE"] + "/").removeprefix("/src/")
+              label = re.sub(r"[^A-Za-z0-9_./+@ -]", "_", str(check))[:180]
+              path = re.sub(r"[^A-Za-z0-9_./+@ -]", "_", path)[:300]
+              findings.append((level, path, max(1, int(line or 1)), label))
+
+          for filename in ("code.json", "packages.json"):
+              report = pathlib.Path(filename)
+              if not report.is_file() or not report.stat().st_size:
+                  add("error", "Missing scanner report - inspect the failed step", filename)
+                  continue
+              data = json.loads(report.read_text())
+              report.unlink()
+              if filename == "code.json":
+                  for hit in data["results"]:
+                      level = "error" if hit["extra"]["severity"] in ("ERROR", "HIGH", "CRITICAL") else "warning"
+                      add(level, hit["check_id"], hit["path"], hit["start"]["line"])
+                  print("Semgrep files scanned:", len(data.get("paths", {}).get("scanned", [])))
+                  if data.get("errors"):
+                      print("::warning::Semgrep reported partial coverage. Review excluded or unparsed files.")
+              else:
+                  for result in data.get("Results", []):
+                      for secret in result.get("Secrets", []):
+                          add("error", secret["RuleID"], result["Target"], secret.get("StartLine"))
+                      for vuln in result.get("Vulnerabilities", []):
+                          severity = vuln.get("Severity", "UNKNOWN")
+                          level = "error" if severity in ("HIGH", "CRITICAL") else "warning"
+                          add(level, f"{severity} {vuln['VulnerabilityID']} {vuln['PkgName']}", result["Target"])
+
+          print(f"{len(findings)} total findings. Showing the first 100, errors first.")
+          for level, path, line, check in sorted(findings)[:100]:
+              print(f"::{level} file={path},line={line}::{check}")
+          if failed:
+              raise SystemExit(1)
+
+  access:
+    name: Service or local access boundaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Run isolated checks
+        run: |
+          node --test .github/security/access.test.mjs
